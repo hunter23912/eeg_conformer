@@ -3,8 +3,8 @@
 import numpy as np
 import scipy.io
 
-root_path = '/Data/SEED/seed_syh/data/'
-save_path = '/Data/SEED/seed_syh/data_cv5fold/'
+root_path = '/SEED/'
+save_path = '/SEED/data_cv5fold/'
 # i, j, k  subject, session, trial
 for i in range(15):
     one_subject = []

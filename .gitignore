@@ -1,0 +1,5 @@
+SEED
+.eeg_env
+.vscode
+**/__pycache__/**
+.github/
