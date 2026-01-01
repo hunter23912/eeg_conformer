@@ -1,16 +1,22 @@
-"""
-EEG conformer 
 
-Test SEED data 1 second
-perform strict 5-fold cross validation 
+"""
+EEG Conformer
+
+本脚本用于在SEED数据集上进行1秒片段的严格5折交叉验证。
+主要流程：
+1. 加载预处理好的SEED数据（每个trial已切分为200采样点的片段，保留trial层级）
+2. 构建Conformer模型（PatchEmbedding+TransformerEncoder+分类头）
+3. 按被试和fold循环，进行训练和测试，记录准确率
 """
 
 
 import argparse
 import os
+# 设置使用的GPU编号
 gpus = [1]
 os.environ['CUDA_DEVICE_ORDER'] = 'PCI_BUS_ID'
 os.environ["CUDA_VISIBLE_DEVICES"] = ','.join(map(str, gpus))
+
 import numpy as np
 import math
 import glob
@@ -59,48 +65,45 @@ cudnn.benchmark = False
 cudnn.deterministic = True
 
 class PatchEmbedding(nn.Module):
+    """
+    PatchEmbedding: 用于将原始EEG片段通过卷积变换为嵌入特征。
+    这里采用SEED专用的ShallowNet结构。
+    输入: (batch, 1, 62, 200)
+    输出: (batch, patch数, emb_size)
+    """
     def __init__(self, emb_size=40):
         super().__init__()
 
-        self.eegnet = nn.Sequential(
-            nn.Conv2d(1, 8, (1, 125), (1, 1)),
-            nn.BatchNorm2d(8),
-            nn.Conv2d(8, 16, (22, 1), (1, 1)),
-            nn.BatchNorm2d(16),
-            nn.ELU(),
-            nn.AvgPool2d((1, 4), (1, 4)),
-            nn.Dropout(0.5),
-            nn.Conv2d(16, 16, (1, 16), (1, 1)),
-            nn.BatchNorm2d(16), 
-            nn.ELU(),
-            nn.AvgPool2d((1, 8), (1, 8)),
-            nn.Dropout2d(0.5)
-        )
-
+        # ShallowNet结构，适配SEED数据
         self.shallownet = nn.Sequential(
-            nn.Conv2d(1, 40, (1, 25), (1, 1)),
-            nn.Conv2d(40, 40, (62, 1), (1, 1)),
-            nn.BatchNorm2d(40),
-            nn.ELU(),
-            nn.AvgPool2d((1, 75), (1, 15)),
-            nn.Dropout(0.5),
+            nn.Conv2d(1, 40, (1, 25), (1, 1)), # 时间卷积
+            nn.Conv2d(40, 40, (62, 1), (1, 1)), # 空间卷积
+            nn.BatchNorm2d(40), # 批归一化，40是通道数
+            nn.ELU(), # 激活函数
+            nn.AvgPool2d((1, 75), (1, 15)), # 平均池化
+            nn.Dropout(0.5), # Dropout防过拟合，0.5是概率
         )
 
+        # 投影到emb_size维度
         self.projection = nn.Sequential(
-            nn.Conv2d(40, emb_size, (1, 1), stride=(1, 1)),  # 5 is better than 1
-            Rearrange('b e (h) (w) -> b (h w) e'),
+            nn.Conv2d(40, emb_size, (1, 1), stride=(1, 1)), # 1x1卷积投影
+            Rearrange('b e (h) (w) -> b (h w) e'), # 重排张量形状
         )
 
-
+    # 前向传播
     def forward(self, x: Tensor) -> Tensor:
-        b, _, _, _ = x.shape
-
+        # x: (batch, 1, 62, 200)
         x = self.shallownet(x)
         x = self.projection(x)
         return x
 
 
 class MultiHeadAttention(nn.Module):
+    """
+    多头自注意力模块，支持残差连接。
+    输入: (batch, patch数, emb_size)
+    输出: (batch, patch数, emb_size)
+    """
     def __init__(self, emb_size, num_heads, dropout):
         super().__init__()
         self.emb_size = emb_size
@@ -130,10 +133,14 @@ class MultiHeadAttention(nn.Module):
 
 
 class ResidualAdd(nn.Module):
+    """
+    残差连接包装器。
+    """
     def __init__(self, fn):
         super().__init__()
         self.fn = fn
 
+    # x + fn(x)
     def forward(self, x, **kwargs):
         res = x
         x = self.fn(x, **kwargs)
@@ -142,6 +149,9 @@ class ResidualAdd(nn.Module):
 
 
 class FeedForwardBlock(nn.Sequential):
+    """
+    前馈全连接模块，两层线性映射，GELU激活。
+    """
     def __init__(self, emb_size, expansion, drop_p):
         super().__init__(
             nn.Linear(emb_size, expansion * emb_size),
@@ -155,6 +165,9 @@ class GELU(nn.Module):
         return input*0.5*(1.0+torch.erf(input/math.sqrt(2.0)))
 
 class TransformerEncoderBlock(nn.Sequential):
+    """
+    Transformer编码器Block，一个标准的编码器层: LN->MHA->LN->FFN
+    """
     def __init__(self,
                  emb_size,
                  num_heads=5,
@@ -177,11 +190,17 @@ class TransformerEncoderBlock(nn.Sequential):
 
 
 class TransformerEncoder(nn.Sequential):
+    """
+    多层Transformer编码器。
+    """
     def __init__(self, depth, emb_size):
         super().__init__(*[TransformerEncoderBlock(emb_size) for _ in range(depth)])
 
 
 class ClassificationHead(nn.Sequential):
+    """
+    分类头: 池化+归一化+全连接
+    """
     def __init__(self, emb_size, n_classes):
         super().__init__()
         self.cov = nn.Sequential(
@@ -218,54 +237,72 @@ class ClassificationHead(nn.Sequential):
 
 # ! Rethink the use of Transformer for EEG signal
 class ViT(nn.Sequential):
+    """
+    主模型: PatchEmbedding + TransformerEncoder + 分类头
+    """
     def __init__(self, emb_size=40, depth=6, n_classes=4, **kwargs):
         super().__init__(
 
-            PatchEmbedding(emb_size),
+            PatchEmbedding(emb_size), 
             TransformerEncoder(depth, emb_size),
             ClassificationHead(emb_size, n_classes)
         )
 
 
 class ExGAN():
+    """
+    实验类：负责数据加载、划分、标准化、模型训练与评估。
+    """
     def __init__(self, nsub, fold):
-        super(ExGAN, self).__init__()
-        self.batch_size = 200
+        # super(ExGAN, self).__init__()
+        self.batch_size = 200 
         self.n_epochs = 600  #1000
-        self.img_height = 22
-        self.img_width = 600
-        self.channels = 1
-        self.c_dim = 4
-        self.lr = 0.0002
-        self.b1 = 0.5
-        self.b2 = 0.999
-        self.alpha = 0.0002
-        self.dimension = (190, 50)
-        self.nSub = nsub
+        self.img_height = 22 # 通道数
+        self.img_width = 600 # 采样点数
+        self.channels = 1 # 将EEG视为单通道图像
+        self.c_dim = 4 # 分类类别数
+        self.lr = 0.0002 # 学习率
+        self.b1 = 0.5 # Adam优化器参数beta1
+        self.b2 = 0.999 # Adam优化器参数beta2
+        self.alpha = 0.0002 # 权重系数，平衡不同损失函数
+        self.dimension = (190, 50) # 特征维度,用于中心损失等特征对齐操作
+        self.nSub = nsub # 被试编号
 
-        self.start_epoch = 0
+        self.start_epoch = 0 # 训练起始轮次
         self.root = '/Data/SEED/seed_syh/data_cv5fold/'
 
-        self.pretrain = False
+        self.pretrain = False # 是否加载预训练模型
 
+        # 记录当前被试和fold的训练日志文件
         self.log_write = open("/Code/CT/results/D_base_comp/seed/5-fold/real/log_subject%d_fold%d.txt" % (self.nSub, fold+1), "w")
 
+        # 汇总输入数据的形状（channels, height, width）
         self.img_shape = (self.channels, self.img_height, self.img_width)
 
+        # 定义Tensor类型
         self.Tensor = torch.cuda.FloatTensor
         self.LongTensor = torch.cuda.LongTensor
 
+        # 定义损失函数
         self.criterion_l1 = torch.nn.L1Loss().cuda()
         self.criterion_l2 = torch.nn.MSELoss().cuda()
         self.criterion_cls = torch.nn.CrossEntropyLoss().cuda()
 
+        # 实例化模型ViT(Conformer), 并使用DataParallel进行多GPU并行加速
         self.model = ViT().cuda()
         self.model = nn.DataParallel(self.model, device_ids=[i for i in range(len(gpus))])
         self.model = self.model.cuda()
 
+        # 存储每个类别的特征中心
         self.centers = {}
 
-    def interaug(self, timg, label):
+    # segmentation and reconstruction数据增强
+    def interaug(self, timg, label): # timg: (N, 1, 62, 200)
+        '''
+        将 Batch 内属于同一类别的样本按时间轴切分成 8 段,
+        随机抽取不同样本的片段重新拼接成新样本，以扩充训练数据。
+        '''
+
         aug_data = []
         aug_label = []
         for cls4aug in range(3):
@@ -295,7 +332,18 @@ class ExGAN():
         return aug_data, aug_label
 
     def get_source_data(self, fold):
+        """
+        加载并划分数据为训练集和测试集，按trial内5折划分。
 
+        逻辑：
+        加载15个trial对象数组；
+        在每个trial内部计算一个fold的片段数；
+        根据fold索引提取测试片段，剩余作为训练片段；
+        使用训练集的均值和标准差对训练集和测试集进行标准化。
+
+        返回：标准化后的训练数据、训练标签、测试数据、测试标签
+        """
+        # 加载预处理好的对象数组 (15个trial)
         self.all_data = np.load(self.root + 'S%d_session1.npy' % self.nSub, allow_pickle=True)
         self.all_label = np.load(self.root + 'S%d_session1_label.npy' % self.nSub, allow_pickle=True)
         self.train_data = []
@@ -303,11 +351,12 @@ class ExGAN():
         self.test_data = []
         self.test_label = []
 
+        # 遍历15个trial，trial内部做5折划分
         for tri in range(np.shape(self.all_data)[0]):
-            tmp_tri = np.array(self.all_data[tri])
+            tmp_tri = np.array(self.all_data[tri])  # (片段数, 62, 200)
             tmp_tri_label = np.array(self.all_label[tri])
 
-            one_fold_num = np.shape(tmp_tri)[0] // 5
+            one_fold_num = np.shape(tmp_tri)[0] // 5  # 每折片段数
             tri_num =  one_fold_num * 5
             tmp_tri_idx = np.arange(tri_num)
             test_idx = np.arange(one_fold_num * fold, one_fold_num * (fold+1))
@@ -318,6 +367,7 @@ class ExGAN():
             self.test_data.append(tmp_tri[test_idx])
             self.test_label.append(tmp_tri_label[test_idx])
         
+        # trial维合并，扩展为 (N, 1, 62, 200)
         self.train_data = np.concatenate(self.train_data)
         self.train_data = np.expand_dims(self.train_data, axis=1)
         self.train_label = np.concatenate(self.train_label)
@@ -325,11 +375,12 @@ class ExGAN():
         self.test_data = np.expand_dims(self.test_data, axis=1)
         self.test_label = np.concatenate(self.test_label)
 
+        # 打乱训练集
         shuffle_num = np.random.permutation(len(self.train_data))
         self.train_data = self.train_data[shuffle_num, :, :, :]
         self.train_label = self.train_label[shuffle_num]
 
-        # standardize
+        # 训练集标准化，测试集用同样均值方差
         target_mean = np.mean(self.train_data)
         target_std = np.std(self.train_data)
         self.train_data = (self.train_data - target_mean) / target_std
@@ -338,9 +389,13 @@ class ExGAN():
         return self.train_data, self.train_label, self.test_data, self.test_label
 
     def update_lr(self, optimizer, lr):
+        '''
+        手动更新学习率，optimizer: 优化器对象
+        '''
         for param_group in optimizer.param_groups:
             param_group['lr'] = lr
 
+    # 另一种数据增强，通常用于BCIIV2a
     def aug(self, img, label):
         aug_data = []
         aug_label = []
@@ -365,33 +420,48 @@ class ExGAN():
 
         return aug_data, aug_label
 
+    # 中心损失的辅助函数
     def update_centers(self, feature, label):
-            deltac = {}
-            count = {}
-            count[0] = 0
-            for i in range(len(label)):
-                l = label[i]
-                if l in deltac:
-                    deltac[l] += self.centers[l]-feature[i]
-                else:
-                    deltac[l] = self.centers[l]-feature[i]
-                if l in count:
-                    count[l] += 1
-                else:
-                    count[l] = 1
+        '''
+        update_centers 的 Docstring
+        计算当前batch特征与类中心的偏移量，并更新类中心
+        :param feature: 模型提取的特征向量
+        :param label: 标签向量
+        '''
+        deltac = {}
+        count = {}
+        count[0] = 0
+        for i in range(len(label)):
+            l = label[i]
+            if l in deltac:
+                deltac[l] += self.centers[l]-feature[i]
+            else:
+                deltac[l] = self.centers[l]-feature[i]
+            if l in count:
+                count[l] += 1
+            else:
+                count[l] = 1
 
-            for ke in deltac.keys():
-                deltac[ke] = deltac[ke]/(count[ke]+1)
+        for ke in deltac.keys():
+            deltac[ke] = deltac[ke]/(count[ke]+1)
 
-            return deltac
+        return deltac
 
+    # 核心训练与评估循环
     def train(self, fold):
+        '''
+        train 的 Docstring
+        
+        :param fold: 当前折
+        '''
 
+        # 获取划分好的训练和测试数据
         img, label, test_data, test_label = self.get_source_data(fold)
 
         img = torch.from_numpy(img)
         label = torch.from_numpy(label + 1)
 
+        # 构建DataLoader和TensorDataset
         dataset = torch.utils.data.TensorDataset(img, label)
         self.dataloader = torch.utils.data.DataLoader(dataset=dataset, batch_size=self.batch_size, shuffle=True)
 
@@ -467,6 +537,8 @@ class ExGAN():
                     bestAcc = acc
                     Y_true = test_label
                     Y_pred = y_pred
+            
+            input("Press Enter to continue...")
 
         averAcc = averAcc / num
         print('The average accuracy of fold%d is:' %(fold+1), averAcc)
@@ -478,6 +550,9 @@ class ExGAN():
 
 
 def main():
+    """
+    主函数：遍历15个被试，每个被试做5折交叉验证，记录准确率。
+    """
     best = 0
     aver = 0
     result_write = open("/Code/CT/results/seed/5-fold/sub_result.txt", "w")
@@ -487,7 +562,7 @@ def main():
         seed_n = np.random.randint(2021)
 
         result_write.write('--------------------------------------------------')
-        # print('seed is ' + str(seed_n))
+        # 设置随机种子，保证可复现
         random.seed(seed_n)
         np.random.seed(seed_n)
         torch.manual_seed(seed_n)
@@ -502,10 +577,10 @@ def main():
         bestAcc = 0
         averAcc = 0
 
+        # 5折交叉验证
         for fold in range(5):
             exgan = ExGAN(i + 1, fold)
             ba, aa, _, _ = exgan.train(fold)
-            # print('THE BEST ACCURACY IS ' + str(ba))
             result_write.write('Best acc of fold' + str(fold+1) + 'is: ' + str(ba) + "\n")
             result_write.write('Aver acc of fold' + str(fold+1) + 'is: ' + str(aa) + "\n")
             bestAcc += ba
@@ -515,12 +590,11 @@ def main():
         averAcc /= 5
         result_write.write('5-fold Best acc is: ' + str(bestAcc) + "\n")
         result_write.write('5-fold Aver acc is: ' + str(averAcc) + "\n")
-        # plot_confusion_matrix(Y_true, Y_pred, i+1)
+        # best, aver 统计所有被试的平均
         best = best + bestAcc
         aver = aver + averAcc
         endtime = datetime.datetime.now()
         print('subject %d duration: '%(i+1) + str(endtime - starttime))
-
 
     best = best / 15
     aver = aver / 15
@@ -532,6 +606,7 @@ def main():
 
 
 if __name__ == "__main__":
+    # 程序入口，打印时间戳
     print(time.asctime(time.localtime(time.time())))
     main()
     print(time.asctime(time.localtime(time.time())))
