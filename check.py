@@ -29,6 +29,20 @@ def check_cv5fold_mat_structure():
         print(f"  Trial {i+1}: data shape: {data_shape}, label shape: {label_shape}, label value: {l_val}")
         input("Press Enter to continue...")
 
+def check_gpu():
+    import torch
+    print("PyTorch Version:", torch.__version__)
+    print("CUDA Available:", torch.cuda.is_available())
+    print("CUDA Version:", torch.version.cuda)
+    print("Device Count:", torch.cuda.device_count())
+
+    if torch.cuda.is_available():
+        print("Current Device:", torch.cuda.current_device())
+        print("Device Name:", torch.cuda.get_device_name(0))
+    else:
+        print("No GPU detected. Please check your driver or CUDA installation.")
+
 if __name__ == '__main__':
-    check_cv5fold_mat_structure()
+    check_gpu()
+    # check_cv5fold_mat_structure()
     # check_mat_structure(seed_original_dir)

@@ -13,7 +13,7 @@ EEG Conformer
 import argparse
 import os
 # 设置使用的GPU编号
-gpus = [1]
+gpus = [0]
 os.environ['CUDA_DEVICE_ORDER'] = 'PCI_BUS_ID'
 os.environ["CUDA_VISIBLE_DEVICES"] = ','.join(map(str, gpus))
 
@@ -256,7 +256,7 @@ class ExGAN():
     def __init__(self, nsub, fold):
         # super(ExGAN, self).__init__()
         self.batch_size = 200 
-        self.n_epochs = 600  #1000
+        self.n_epochs = 100  #1000
         self.img_height = 22 # 通道数
         self.img_width = 600 # 采样点数
         self.channels = 1 # 将EEG视为单通道图像
@@ -269,29 +269,44 @@ class ExGAN():
         self.nSub = nsub # 被试编号
 
         self.start_epoch = 0 # 训练起始轮次
-        self.root = '/Data/SEED/seed_syh/data_cv5fold/'
+        self.root = 'SEED/data_cv5fold/'
 
         self.pretrain = False # 是否加载预训练模型
 
         # 记录当前被试和fold的训练日志文件
-        self.log_write = open("/Code/CT/results/D_base_comp/seed/5-fold/real/log_subject%d_fold%d.txt" % (self.nSub, fold+1), "w")
+        log_dir = "results/5-fold/real/"
+        os.makedirs(log_dir, exist_ok=True)
+        self.log_write = open(os.path.join(log_dir, "log_subject%d_fold%d.txt" % (self.nSub, fold+1)), "w")
 
         # 汇总输入数据的形状（channels, height, width）
         self.img_shape = (self.channels, self.img_height, self.img_width)
 
         # 定义Tensor类型
-        self.Tensor = torch.cuda.FloatTensor
-        self.LongTensor = torch.cuda.LongTensor
+        # self.Tensor = torch.cuda.FloatTensor
+        # self.LongTensor = torch.cuda.LongTensor
+        self.Tensor = torch.cuda.FloatTensor if torch.cuda.is_available() else torch.FloatTensor
+        self.LongTensor = torch.cuda.LongTensor if torch.cuda.is_available() else torch.LongTensor
+
+        device = torch.device("cuda" if torch.cuda.is_available() else exit("111"))
 
         # 定义损失函数
-        self.criterion_l1 = torch.nn.L1Loss().cuda()
-        self.criterion_l2 = torch.nn.MSELoss().cuda()
-        self.criterion_cls = torch.nn.CrossEntropyLoss().cuda()
+        self.criterion_l1 = torch.nn.L1Loss().to(device)
+        self.criterion_l2 = torch.nn.MSELoss().to(device)
+        self.criterion_cls = torch.nn.CrossEntropyLoss().to(device)
+        # self.criterion_l1 = torch.nn.L1Loss().cuda()
+        # self.criterion_l2 = torch.nn.MSELoss().cuda()
+        # self.criterion_cls = torch.nn.CrossEntropyLoss().cuda()
 
         # 实例化模型ViT(Conformer), 并使用DataParallel进行多GPU并行加速
-        self.model = ViT().cuda()
-        self.model = nn.DataParallel(self.model, device_ids=[i for i in range(len(gpus))])
-        self.model = self.model.cuda()
+        self.model = ViT().to(device)
+        self.model = nn.DataParallel(self.model)
+        self.model = self.model.to(device)
+
+        # --------
+        # self.model = ViT().cuda()
+        # self.model = nn.DataParallel(self.model, device_ids=[i for i in range(len(gpus))])
+        # self.model = self.model.cuda()
+        # --------
 
         # 存储每个类别的特征中心
         self.centers = {}
@@ -344,8 +359,8 @@ class ExGAN():
         返回：标准化后的训练数据、训练标签、测试数据、测试标签
         """
         # 加载预处理好的对象数组 (15个trial)
-        self.all_data = np.load(self.root + 'S%d_session1.npy' % self.nSub, allow_pickle=True)
-        self.all_label = np.load(self.root + 'S%d_session1_label.npy' % self.nSub, allow_pickle=True)
+        self.all_data = np.load(self.root + 'S%d/S%d_session1.npy' % (self.nSub, self.nSub), allow_pickle=True)
+        self.all_label = np.load(self.root + 'S%d/S%d_session1_label.npy' % (self.nSub, self.nSub), allow_pickle=True)
         self.train_data = []
         self.train_label = []
         self.test_data = []
@@ -538,7 +553,7 @@ class ExGAN():
                     Y_true = test_label
                     Y_pred = y_pred
             
-            input("Press Enter to continue...")
+            print("epoch %d duration: " % e + str(out_epoch - in_epoch))
 
         averAcc = averAcc / num
         print('The average accuracy of fold%d is:' %(fold+1), averAcc)
@@ -555,7 +570,10 @@ def main():
     """
     best = 0
     aver = 0
-    result_write = open("/Code/CT/results/seed/5-fold/sub_result.txt", "w")
+    # result_write = open("/Code/CT/results/seed/5-fold/sub_result.txt", "w")
+    result_dir = "results/5-fold/"
+    os.makedirs(result_dir, exist_ok=True)
+    result_write = open(os.path.join(result_dir, "sub_result.txt"), "w")
 
     for i in range(15):
         starttime = datetime.datetime.now()
