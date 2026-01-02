@@ -84,7 +84,7 @@ class PatchEmbedding(nn.Module):
             nn.Dropout(0.5), # Dropout防过拟合，0.5是概率
         )
 
-        # 投影到emb_size维度
+        # 投影到emb_size维度,便于Transformer处理
         self.projection = nn.Sequential(
             nn.Conv2d(40, emb_size, (1, 1), stride=(1, 1)), # 1x1卷积投影
             Rearrange('b e (h) (w) -> b (h w) e'), # 重排张量形状
@@ -108,27 +108,45 @@ class MultiHeadAttention(nn.Module):
         super().__init__()
         self.emb_size = emb_size
         self.num_heads = num_heads
-        self.keys = nn.Linear(emb_size, emb_size)
-        self.queries = nn.Linear(emb_size, emb_size)
-        self.values = nn.Linear(emb_size, emb_size)
+        '''
+        1.用q,k计算相似度(我关心的特征和你提供的特征的匹配度)，得到注意力权重
+        2.用这些权重对v进行加权,实现信息的全局融合
+        '''
+        self.keys = nn.Linear(emb_size, emb_size) # 当前patch具备什么特征(可以被其他patch检测到的特征)
+        self.queries = nn.Linear(emb_size, emb_size) # q当前patch想关注什么特征(表达在全局范围内想要寻找的信息)
+        self.values = nn.Linear(emb_size, emb_size) # v当前位置包含的信息内容(是最终被加权汇聚的信息体)
         self.att_drop = nn.Dropout(dropout)
-        self.projection = nn.Linear(emb_size, emb_size)
+        self.projection = nn.Linear(emb_size, emb_size) # 拼接后多个head是分块排列的,需要线性映射融合
 
+    # 多头注意力的核心实现
     def forward(self, x: Tensor, mask: Tensor = None) -> Tensor:
+        # 进行多头拆分
         queries = rearrange(self.queries(x), "b n (h d) -> b h n d", h=self.num_heads)
         keys = rearrange(self.keys(x), "b n (h d) -> b h n d", h=self.num_heads)
         values = rearrange(self.values(x), "b n (h d) -> b h n d", h=self.num_heads)
-        energy = torch.einsum('bhqd, bhkd -> bhqk', queries, keys)  # batch, num_heads, query_len, key_len
+
+        # 将最后一个维度d进行点积，得到注意力权重矩阵,都是四维张量,energy:(b, h, q, k)记录了每个query和key的相似度
+        energy = torch.einsum('bhqd, bhkd -> bhqk', queries, keys)  
         if mask is not None:
             fill_value = torch.finfo(torch.float32).min
             energy.mask_fill(~mask, fill_value)
 
+        # 归一化注意力权重,防止点积结果过大
         scaling = self.emb_size ** (1 / 2)
         att = F.softmax(energy / scaling, dim=-1)
+
+        # Dropout
         att = self.att_drop(att)
+
+        # 注意力矩阵和values的矩阵乘积,得到加权后的输出。att:(b, h, n, n), values:(b, h, n, d) qkv维度都是n
         out = torch.einsum('bhal, bhlv -> bhav ', att, values)
+
+        # 合并多头，升维到emb_size
         out = rearrange(out, "b h n d -> b n (h d)")
+
+        # 混合多头输出
         out = self.projection(out)
+
         return out
 
 
@@ -138,19 +156,19 @@ class ResidualAdd(nn.Module):
     """
     def __init__(self, fn):
         super().__init__()
-        self.fn = fn
+        self.fn = fn 
 
     # x + fn(x)
     def forward(self, x, **kwargs):
-        res = x
-        x = self.fn(x, **kwargs)
-        x += res
+        res = x # 原始输入
+        x = self.fn(x, **kwargs) # 这一层得到的信息
+        x += res # 残差连接
         return x
 
 
 class FeedForwardBlock(nn.Sequential):
     """
-    前馈全连接模块，两层线性映射，GELU激活。
+    前馈全连接模块，两层线性映射，GELU激活，主要是引入非线性并强化attention后的特征表达能力。
     """
     def __init__(self, emb_size, expansion, drop_p):
         super().__init__(
@@ -160,9 +178,12 @@ class FeedForwardBlock(nn.Sequential):
             nn.Linear(expansion * emb_size, emb_size),
         )
 
-class GELU(nn.Module):
-    def forward(self, input: Tensor) -> Tensor:
-        return input*0.5*(1.0+torch.erf(input/math.sqrt(2.0)))
+# 没有使用到的GELU实现
+# class GELU(nn.Module):
+    # def forward(self, input: Tensor) -> Tensor:
+        # return input*0.5*(1.0+torch.erf(input/math.sqrt(2.0)))
+        # 一个常用的GELU近似实现
+        # return 0.5 * input * (1.0 + torch.tanh(math.sqrt(2.0 / math.pi) * (input + 0.044715 * input ** 3)))
 
 class TransformerEncoderBlock(nn.Sequential):
     """
@@ -191,7 +212,8 @@ class TransformerEncoderBlock(nn.Sequential):
 
 class TransformerEncoder(nn.Sequential):
     """
-    多层Transformer编码器。
+    多层Transformer编码器，层数：depth。
+    由多个TransformerEncoderBlock堆叠而成。
     """
     def __init__(self, depth, emb_size):
         super().__init__(*[TransformerEncoderBlock(emb_size) for _ in range(depth)])
@@ -199,20 +221,27 @@ class TransformerEncoder(nn.Sequential):
 
 class ClassificationHead(nn.Sequential):
     """
-    分类头: 池化+归一化+全连接
+    分类头: 针对不同任务的分类器设计。
+    包含多种分类头实现，可根据需要选择。
     """
     def __init__(self, emb_size, n_classes):
         super().__init__()
+
+        # 对输入的patch序列进行平均池化，从190维降到1维
         self.cov = nn.Sequential(
-            nn.Conv1d(190, 1, 1, 1),
-            nn.LeakyReLU(0.2),
+            nn.Conv1d(190, 1, 1, 1), # 分别是输入通道数，输出通道数，卷积核大小，步长
+            nn.LeakyReLU(0.2), # 激活函数，负斜率为0.2
             nn.Dropout(0.5)
         )
+
+        # 对平均池化，归一化，全连接分类，适合Transformer输出
         self.clshead = nn.Sequential(
             Reduce('b n e -> b e', reduction='mean'),
             nn.LayerNorm(emb_size),
             nn.Linear(emb_size, n_classes)
         )
+
+        # 均值池化后的全连接分类，适合需要更强特征变换和正则化的场景
         self.clshead_fc = nn.Sequential(
             Reduce('b n e -> b e', reduction='mean'),
             nn.LayerNorm(emb_size),
@@ -221,6 +250,8 @@ class ClassificationHead(nn.Sequential):
             nn.Dropout(0.5),
             nn.Linear(32, n_classes)
         )
+
+        # 对展平后的特征做分类280->32->3
         self.fc = nn.Sequential(
             nn.Linear(280, 32),
             nn.ELU(),
@@ -228,9 +259,10 @@ class ClassificationHead(nn.Sequential):
             nn.Linear(32, 3)
         )
 
+    # 
     def forward(self, x):
-        x = x.contiguous().view(x.size(0), -1)
-        out = self.fc(x)
+        x = x.contiguous().view(x.size(0), -1) # -1表示自适应计算展平后的维度，如：（32，40，1，7）->（32，280）
+        out = self.fc(x) # 实际使用的分类头
         
         return x, out
 
@@ -245,7 +277,7 @@ class ViT(nn.Sequential):
 
             PatchEmbedding(emb_size), 
             TransformerEncoder(depth, emb_size),
-            ClassificationHead(emb_size, n_classes)
+            ClassificationHead(emb_size, n_classes) # 在这个模块中，会自动调用其中重写过的forward方法
         )
 
 
@@ -290,9 +322,9 @@ class ExGAN():
         device = torch.device("cuda" if torch.cuda.is_available() else exit("111"))
 
         # 定义损失函数
-        self.criterion_l1 = torch.nn.L1Loss().to(device)
-        self.criterion_l2 = torch.nn.MSELoss().to(device)
-        self.criterion_cls = torch.nn.CrossEntropyLoss().to(device)
+        self.criterion_l1 = torch.nn.L1Loss().to(device) # 平均绝对误差损失
+        self.criterion_l2 = torch.nn.MSELoss().to(device) # 均方误差损失
+        self.criterion_cls = torch.nn.CrossEntropyLoss().to(device) # 交叉熵损失
         # self.criterion_l1 = torch.nn.L1Loss().cuda()
         # self.criterion_l2 = torch.nn.MSELoss().cuda()
         # self.criterion_cls = torch.nn.CrossEntropyLoss().cuda()
@@ -311,7 +343,7 @@ class ExGAN():
         # 存储每个类别的特征中心
         self.centers = {}
 
-    # segmentation and reconstruction数据增强
+    # segmentation and reconstruction数据增强（并未使用）
     def interaug(self, timg, label): # timg: (N, 1, 62, 200)
         '''
         将 Batch 内属于同一类别的样本按时间轴切分成 8 段,
@@ -372,9 +404,11 @@ class ExGAN():
             tmp_tri_label = np.array(self.all_label[tri])
 
             one_fold_num = np.shape(tmp_tri)[0] // 5  # 每折片段数
-            tri_num =  one_fold_num * 5
-            tmp_tri_idx = np.arange(tri_num)
-            test_idx = np.arange(one_fold_num * fold, one_fold_num * (fold+1))
+            tri_num =  one_fold_num * 5 # 总片段数
+
+            # 生成训练集和测试集索引
+            tmp_tri_idx = np.arange(tri_num) # 所有片段索引
+            test_idx = np.arange(one_fold_num * fold, one_fold_num * (fold+1)) # 测试集索引
             train_idx = np.delete(tmp_tri_idx, test_idx)
 
             self.train_data.append(tmp_tri[train_idx])
@@ -382,7 +416,7 @@ class ExGAN():
             self.test_data.append(tmp_tri[test_idx])
             self.test_label.append(tmp_tri_label[test_idx])
         
-        # trial维合并，扩展为 (N, 1, 62, 200)
+        # trial维合并，扩展为 (N, 1, 62, 200)，适配模型输入（batch, channel, height, width）
         self.train_data = np.concatenate(self.train_data)
         self.train_data = np.expand_dims(self.train_data, axis=1)
         self.train_label = np.concatenate(self.train_label)
@@ -403,6 +437,7 @@ class ExGAN():
 
         return self.train_data, self.train_label, self.test_data, self.test_label
 
+    # 并未使用到的学习率更新函数
     def update_lr(self, optimizer, lr):
         '''
         手动更新学习率，optimizer: 优化器对象
@@ -435,7 +470,7 @@ class ExGAN():
 
         return aug_data, aug_label
 
-    # 中心损失的辅助函数
+    # 中心损失的辅助函数（并未使用）
     def update_centers(self, feature, label):
         '''
         update_centers 的 Docstring
@@ -474,7 +509,7 @@ class ExGAN():
         img, label, test_data, test_label = self.get_source_data(fold)
 
         img = torch.from_numpy(img)
-        label = torch.from_numpy(label + 1)
+        label = torch.from_numpy(label + 1) # 先将标签变成0，1，2，再转为tensor
 
         # 构建DataLoader和TensorDataset
         dataset = torch.utils.data.TensorDataset(img, label)
@@ -492,7 +527,7 @@ class ExGAN():
         # Optimizers
         self.optimizer = torch.optim.Adam(self.model.parameters(), lr=self.lr, betas=(self.b1, self.b2))
 
-        test_data = Variable(test_data.type(self.Tensor))
+        test_data = Variable(test_data.type(self.Tensor)) # 早期将张量包装成可自动求导的变量，但现在Tensor本身已经支持自动求导等价于Tensor
         test_label = Variable(test_label.type(self.LongTensor))
 
         bestAcc = 0
@@ -524,9 +559,9 @@ class ExGAN():
 
                 loss = self.criterion_cls(outputs, label)
 
-                self.optimizer.zero_grad()
+                self.optimizer.zero_grad() # 梯度清零
                 loss.backward()
-                self.optimizer.step()
+                self.optimizer.step() # 参数更新
 
             out_epoch = time.time()
 
@@ -577,15 +612,15 @@ def main():
 
     for i in range(15):
         starttime = datetime.datetime.now()
-        seed_n = np.random.randint(2021)
+        seed_n = np.random.randint(2021) # 生成一个种子编号
 
         result_write.write('--------------------------------------------------')
-        # 设置随机种子，保证可复现
-        random.seed(seed_n)
-        np.random.seed(seed_n)
-        torch.manual_seed(seed_n)
-        torch.cuda.manual_seed(seed_n)
-        torch.cuda.manual_seed_all(seed_n)
+        # 通过编号来控制随机的相同度，保证可复现
+        random.seed(seed_n) # 设置random模块的种子
+        np.random.seed(seed_n) # 设置numpy模块的种子
+        torch.manual_seed(seed_n) # 设置torch模块的种子
+        torch.cuda.manual_seed(seed_n) # 设置torch.cuda模块的种子
+        torch.cuda.manual_seed_all(seed_n) # 设置所有GPU的种子
         print('Subject %d' % (i+1))
         
         result_write.write('Subject ' + str(i + 1) + ' : ' + 'Seed is: ' + str(seed_n) + "\n")
