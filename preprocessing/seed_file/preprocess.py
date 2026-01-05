@@ -41,6 +41,13 @@ def change_name(orignal_name):
         return None
 
 def main():
+    '''
+    将SEED数据集按trial拆分并保存
+    1. 对每个trial进行带通滤波(4-47Hz)
+    2. 对每个trial进行z-score标准化
+    3. 保存为单独的.mat文件，包含trial_data和trial_label
+    4. 文件命名格式为S{sub_idx}_{session_idx}_{trial_idx}.mat
+    '''
     print(f"data source: {root_path}")
     print(f"save target: {dst_dir}")
 

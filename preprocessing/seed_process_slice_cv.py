@@ -13,6 +13,12 @@ TRIAL_LABELS = np.array([1, 0, -1, -1, 0, 1, -1, 0, 1, 1, 0, -1, 0, 1, -1])
 
 
 def old_process():
+    '''
+    对SEED数据集进行按trial切分保存的旧处理方式
+    1. 读取每个被试每个session的trial数据
+    2. 将每个trial按200时间点切分为多个小trial
+    3. 保存为.npy文件，包含所有trial数据和标签
+    '''
     # i, j, k  subject, session, trial
     for i in range(1,15):
         print("Processing Subject %d"%(i+1))

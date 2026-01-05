@@ -120,7 +120,7 @@ class MultiHeadAttention(nn.Module):
 
     # 多头注意力的核心实现
     def forward(self, x: Tensor, mask: Tensor = None) -> Tensor:
-        # 进行多头拆分
+        # 进行多头拆分，b: batch, n: patch数, h: 头数, d: 每头维度
         queries = rearrange(self.queries(x), "b n (h d) -> b h n d", h=self.num_heads)
         keys = rearrange(self.keys(x), "b n (h d) -> b h n d", h=self.num_heads)
         values = rearrange(self.values(x), "b n (h d) -> b h n d", h=self.num_heads)
@@ -196,6 +196,7 @@ class TransformerEncoderBlock(nn.Sequential):
                  forward_expansion=4,
                  forward_drop_p=0.5):
         super().__init__(
+            # 都用了残差连接，x分别与MHA和FFN的输出相加
             ResidualAdd(nn.Sequential(
                 nn.LayerNorm(emb_size),
                 MultiHeadAttention(emb_size, num_heads, drop_p),
@@ -270,7 +271,7 @@ class ClassificationHead(nn.Sequential):
 # ! Rethink the use of Transformer for EEG signal
 class ViT(nn.Sequential):
     """
-    主模型: PatchEmbedding + TransformerEncoder + 分类头
+    主模型: Vision Transformer PatchEmbedding + TransformerEncoder + 分类头
     """
     def __init__(self, emb_size=40, depth=6, n_classes=4, **kwargs):
         super().__init__(
